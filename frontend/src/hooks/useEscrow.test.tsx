@@ -53,7 +53,7 @@ vi.mock("@stellar/stellar-sdk", () => ({
 import { ContractReadError } from "../lib/errors";
 import { useEscrow } from "./useEscrow";
 // The mocked helpers, so we can assert how the arguments are encoded.
-import { scString, scU32, scU64 } from "../lib/stellar";
+import { scI128, scString, scU32, scU64 } from "../lib/stellar";
 import { ToastProvider } from "./ToastProvider";
 import Toaster from "../components/Toaster";
 
@@ -545,5 +545,146 @@ describe("useEscrow transaction toasts", () => {
     });
 
     expect(screen.queryByLabelText("Transaction notifications")).toBeNull();
+  });
+});
+
+describe("useEscrow recovery and resolution helpers (#509, #512)", () => {
+  it("reports the created escrow before funding so callers can persist recovery", async () => {
+    const events: string[] = [];
+    h.buildContractCall
+      .mockImplementationOnce(async () => {
+        events.push("build-create");
+        return { xdr: "create-xdr", result: 7n };
+      })
+      .mockImplementationOnce(async () => {
+        events.push("build-fund");
+        return { xdr: "fund-xdr", result: 0n };
+      });
+    const { result } = renderEscrow();
+
+    let fundResult: { id: bigint; hash: string; createHash?: string } | undefined;
+    await act(async () => {
+      fundResult = await result.current.createAndFund(
+        "GFREELANCER",
+        "CTOKEN",
+        [{ amount: 5_000_000n, deadline: 0n }],
+        1_900_000_000n,
+        {
+          onCreated: ({ id, createHash }) => {
+            events.push(`onCreated:${id}:${createHash}`);
+          },
+        },
+      );
+    });
+
+    expect(events).toEqual([
+      "build-create",
+      "onCreated:7:HASH",
+      "build-fund",
+    ]);
+    expect(fundResult).toEqual({ id: 7n, hash: "HASH", createHash: "HASH" });
+    expect(h.buildContractCall.mock.calls.map((c) => c[2])).toEqual(["create", "fund"]);
+  });
+
+  it("does not fund when the create progress hook throws", async () => {
+    h.buildContractCall.mockResolvedValueOnce({ xdr: "create-xdr", result: 7n });
+    const { result } = renderEscrow();
+
+    let failed = false;
+    await act(async () => {
+      try {
+        await result.current.createAndFund(
+          "GFREELANCER",
+          "CTOKEN",
+          [{ amount: 1n, deadline: 0n }],
+          1_900_000_000n,
+          {
+            onCreated: () => {
+              throw new Error("storage failed");
+            },
+          },
+        );
+      } catch {
+        failed = true;
+      }
+    });
+
+    // The hook wraps submission errors into its error state rather than throwing.
+    expect(failed).toBe(false);
+    expect(h.buildContractCall).toHaveBeenCalledTimes(1);
+    expect(result.current.error).toBeTruthy();
+  });
+
+  it("resumes only the fund step for an existing escrow", async () => {
+    const { result } = renderEscrow();
+
+    await act(async () => {
+      await result.current.fundEscrow(7n);
+    });
+
+    expect(h.buildContractCall).toHaveBeenCalledTimes(1);
+    expect(h.buildContractCall.mock.calls[0][1]).toBe("CESCROW");
+    expect(h.buildContractCall.mock.calls[0][2]).toBe("fund");
+    expect(scU64).toHaveBeenCalledWith(7n);
+  });
+
+  it("reports open and raise progress separately", async () => {
+    h.buildContractCall
+      .mockResolvedValueOnce({ xdr: "open-xdr", result: 0n })
+      .mockResolvedValueOnce({ xdr: "raise-xdr", result: 3n });
+    h.sendTransaction
+      .mockResolvedValueOnce({ status: "PENDING", hash: "OPENHASH" })
+      .mockResolvedValueOnce({ status: "PENDING", hash: "RAISEHASH" });
+    const progress: string[] = [];
+    const { result } = renderEscrow();
+
+    let opened: { hash: string; disputeId: bigint } | undefined;
+    await act(async () => {
+      opened = await result.current.openDispute(7n, "Milestone never delivered", {
+        onOpened: ({ openTxHash }) => {
+          progress.push(`opened:${openTxHash}`);
+        },
+        onRaised: ({ raiseTxHash, disputeId }) => {
+          progress.push(`raised:${raiseTxHash}:${disputeId}`);
+        },
+      });
+    });
+
+    expect(progress).toEqual(["opened:OPENHASH", "raised:RAISEHASH:3"]);
+    expect(opened).toEqual({ hash: "RAISEHASH", disputeId: 3n });
+  });
+
+  it("resumes after open_dispute with dispute.raise only", async () => {
+    h.buildContractCall.mockResolvedValueOnce({ xdr: "raise-xdr", result: 4n });
+    const { result } = renderEscrow();
+
+    let raised: { hash: string; disputeId: bigint } | undefined;
+    await act(async () => {
+      raised = await result.current.raiseDispute(7n, "Milestone never delivered");
+    });
+
+    expect(h.buildContractCall).toHaveBeenCalledTimes(1);
+    expect(h.buildContractCall.mock.calls[0][1]).toBe("CDISPUTE");
+    expect(h.buildContractCall.mock.calls[0][2]).toBe("raise");
+    expect(raised).toEqual({ hash: "HASH", disputeId: 4n });
+  });
+
+  it("finalizes a dispute via dispute.arbitrate with the on-chain dispute id and stroop shares", async () => {
+    const { result } = renderEscrow();
+
+    await act(async () => {
+      await result.current.resolveDispute(0n, 25_000_000n, 75_000_000n);
+    });
+
+    expect(h.buildContractCall).toHaveBeenCalledWith(
+      "GCLIENT",
+      "CDISPUTE",
+      "arbitrate",
+      expect.any(Array),
+    );
+    expect(scU64).toHaveBeenCalledWith(0n);
+    expect(scI128).toHaveBeenCalledWith(25_000_000n);
+    expect(scI128).toHaveBeenCalledWith(75_000_000n);
+    expect(result.current.error).toBeNull();
   });
 });

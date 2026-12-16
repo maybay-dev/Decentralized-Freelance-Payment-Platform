@@ -792,8 +792,16 @@ export async function authenticate(
   }
 }
 
-/** Create the off-chain job record (requires a token from `authenticate`). */
-export async function createJob(input: CreateJobInput, token: string): Promise<JobApi> {
+/**
+ * Create the off-chain job record (requires a token from `authenticate`).
+ * Pass a stable `idempotencyKey` when retrying a create so a lost response
+ * cannot produce a duplicate job row for the same funded escrow (#509).
+ */
+export async function createJob(
+  input: CreateJobInput,
+  token: string,
+  idempotencyKey?: string,
+): Promise<JobApi> {
   const res = await fetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/jobs`,
@@ -802,6 +810,7 @@ export async function createJob(input: CreateJobInput, token: string): Promise<J
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${token}`,
+        ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}),
       },
       body: JSON.stringify(input),
     },
@@ -954,6 +963,45 @@ export async function linkDisputeId(
   );
   if (!res.ok) throw new Error(`Could not record the dispute id (HTTP ${res.status})`);
   return (await res.json()) as DisputeApi;
+}
+
+export interface ResolveDisputeInput {
+  /** Whole units of the job's asset (converted at its decimals by the API). */
+  clientShare: number;
+  freelancerShare: number;
+}
+
+/**
+ * Ask the API to validate the resolve preconditions and build the
+ * `dispute.arbitrate` transaction (issue #512). Authorization is checked on the
+ * server against the arbitrator panel; the wallet still signs the call itself
+ * through `useEscrow.resolveDispute`.
+ */
+export async function requestDisputeResolve(
+  disputeId: string,
+  input: ResolveDisputeInput,
+  token: string,
+): Promise<{ xdr: string }> {
+  const res = await fetchWithAuth(
+    undefined,
+    `${API_BASE_URL}/api/disputes/${encodeURIComponent(disputeId)}/resolve`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(input),
+    },
+    token,
+  );
+  if (!res.ok) {
+    const errorData = await res.json().catch(() => null);
+    throw new Error(
+      extractErrorMessage(errorData, `Could not prepare dispute resolution (HTTP ${res.status})`),
+    );
+  }
+  return (await res.json()) as { xdr: string };
 }
 
 // ---------------------------------------------------------------------------
@@ -1239,6 +1287,37 @@ export async function markMessagesRead(jobId: string, token: string): Promise<nu
   if (!res.ok) throw new Error(`Could not update read state (HTTP ${res.status})`);
   const { markedRead } = (await res.json()) as { markedRead: number };
   return markedRead;
+}
+
+/**
+ * Exchange the bearer session for a short-lived, single-use SSE ticket (#510).
+ * Keeps the long-lived JWT out of stream URLs, access logs, and proxies.
+ */
+export async function fetchStreamTicket(
+  jobId: string,
+  token: string,
+): Promise<{ ticket: string; expiresInSeconds: number }> {
+  const res = await fetchWithAuth(
+    undefined,
+    `${API_BASE_URL}/api/messages/${encodeURIComponent(jobId)}/stream-ticket`,
+    {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+    },
+    token,
+  );
+  if (!res.ok) throw new Error(`Could not open the message stream (HTTP ${res.status})`);
+  return (await res.json()) as { ticket: string; expiresInSeconds: number };
+}
+
+/** Build the SSE URL against the configured API origin with an opaque ticket. */
+export function buildMessageStreamUrl(
+  jobId: string,
+  ticket: string,
+  baseUrl: string = API_BASE_URL,
+): string {
+  const origin = baseUrl.replace(/\/+$/, "");
+  return `${origin}/api/messages/${encodeURIComponent(jobId)}/stream?ticket=${encodeURIComponent(ticket)}`;
 }
 
 /** Total unread messages, plus one count per job, for the authenticated user. */
